@@ -214,6 +214,122 @@
         };
         // PDF_END
 
+        // ===== YIL RAPORU / EXCEL YARDIMCILARI =====
+        // YEAR_BEGIN
+        const FIRST_DATA_YEAR = 2025; // uygulamadaki ilk veri yılı (yıl seçici buradan başlar)
+        const yearOf = (d) => parseInt(String(d || '').slice(0, 4), 10);
+        // Üretim kayıtları için yükleme penceresi: bu yılın başı ile son 180 günden hangisi daha eskiyse.
+        // (Yıllık sayaçlar için yılın tamamı, yıl başında da devam eden partiler için son 6 ay elde olur.)
+        const logsWindowStart = (now) => {
+            const n = now || new Date();
+            const jan1 = new Date(n.getFullYear(), 0, 1);
+            const back = new Date(n.getTime() - 180 * 86400000);
+            return (back < jan1 ? back : jan1).toISOString();
+        };
+        // Satışlar canlı olarak geçen yılın başından itibaren yüklenir (bu yıl + geçen yıl karşılaştırması için)
+        const salesWindowStart = (now) => `${(now || new Date()).getFullYear() - 1}-01-01`;
+        const yearRange = (y) => [`${y}-01-01`, `${y}-12-31`];
+        const sortByTsDesc = (arr) => arr.sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+
+        const computeYearReport = (salesList, year) => {
+            const totals = {}; const productStats = {}; const customerStats = {}; const byMonth = {};
+            let count = 0;
+            (salesList || []).forEach(s => {
+                if (yearOf(s.date) !== year) return;
+                count++;
+                const cur = s.currency || 'TRY';
+                const amt = s.grandTotal || 0;
+                totals[cur] = (totals[cur] || 0) + amt;
+                const mk = String(s.date).slice(0, 7);
+                if (!byMonth[mk]) byMonth[mk] = { TRY: 0, USD: 0, EUR: 0 };
+                byMonth[mk][cur] = (byMonth[mk][cur] || 0) + amt;
+                if (!customerStats[s.customer]) customerStats[s.customer] = {};
+                customerStats[s.customer][cur] = (customerStats[s.customer][cur] || 0) + amt;
+                (s.items || []).forEach(it => { productStats[it.product] = (productStats[it.product] || 0) + (it.count || 0); });
+            });
+            const flatCustomers = [];
+            Object.entries(customerStats).forEach(([name, curs]) => Object.entries(curs).forEach(([currency, total]) => flatCustomers.push({ name, currency, total })));
+            flatCustomers.sort((a, b) => b.total - a.total);
+            return {
+                count, totals,
+                sortedProducts: Object.entries(productStats).sort((a, b) => b[1] - a[1]),
+                flatCustomers,
+                months: Object.keys(byMonth).sort((a, b) => b.localeCompare(a)).map(m => ({ month: m, totals: byMonth[m] }))
+            };
+        };
+
+        const computeYearProduction = (logs, year, machineIds) => {
+            const parts = {}; let total = 0;
+            (logs || []).forEach(l => {
+                if (yearOf(l.date) !== year || !l.partName) return;
+                const c = l.count || 0;
+                if (!parts[l.partName]) { parts[l.partName] = { name: l.partName, total: 0, byMachine: {} }; machineIds.forEach(id => parts[l.partName].byMachine[id] = 0); }
+                parts[l.partName].total += c;
+                parts[l.partName].byMachine[l.machineId] = (parts[l.partName].byMachine[l.machineId] || 0) + c;
+                total += c;
+            });
+            return { total, parts: Object.values(parts).sort((a, b) => b.total - a.total) };
+        };
+
+        // Excel çalışma kitabı: Satışlar, Müşteri Özeti, Ürün Özeti, Aylık Ciro, Üretim, Üretim Özeti
+        const buildYearWorkbook = (XLSX, year, salesList, logsList, machineIds) => {
+            const toDate = (s) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s || ''); return m ? new Date(+m[1], +m[2] - 1, +m[3]) : (s || ''); };
+            const hhmm = (ts) => { const d = new Date(ts); return isNaN(d) ? '' : d.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }); };
+            const r2 = (v) => Math.round((v || 0) * 100) / 100;
+            const sheet = (rows, widths) => { const ws = XLSX.utils.aoa_to_sheet(rows, { dateNF: 'dd/mm/yyyy' }); ws['!cols'] = widths.map(w => ({ wch: w })); return ws; };
+            const wb = XLSX.utils.book_new();
+            const yearSales = (salesList || []).filter(s => yearOf(s.date) === year).sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.timestamp || '').localeCompare(String(b.timestamp || '')));
+            const yearLogs = (logsList || []).filter(l => yearOf(l.date) === year).sort((a, b) => String(a.timestamp || '').localeCompare(String(b.timestamp || '')));
+
+            const sRows = [["Tarih", "Proforma No", "Müşteri", "Ürün", "Adet", "Birim Fiyat", "Döviz", "KDV %", "KDV Tutarı", "Satır Toplamı"]];
+            yearSales.forEach(s => {
+                const calc = receiptCalc(s);
+                calc.lines.forEach(l => sRows.push([toDate(s.date), receiptNo(s.timestamp), s.customer || '', l.product || '', l.count || 0, r2(l.price), (CURRENCIES[l.currency] || CURRENCIES.TRY).label, l.rate, r2(l.kdv), r2(l.total)]));
+            });
+            XLSX.utils.book_append_sheet(wb, sheet(sRows, [11, 13, 28, 32, 7, 12, 7, 7, 12, 14]), "Satışlar");
+
+            const rep = computeYearReport(yearSales, year);
+            const fisCount = {}; yearSales.forEach(s => { const k = s.customer + '|' + (s.currency || 'TRY'); fisCount[k] = (fisCount[k] || 0) + 1; });
+            const cRows = [["Müşteri", "Döviz", "Fiş Sayısı", "Toplam (KDV dahil)"]];
+            rep.flatCustomers.forEach(c => cRows.push([c.name, (CURRENCIES[c.currency] || CURRENCIES.TRY).label, fisCount[c.name + '|' + c.currency] || 0, r2(c.total)]));
+            XLSX.utils.book_append_sheet(wb, sheet(cRows, [32, 7, 10, 18]), "Müşteri Özeti");
+
+            const pRows = [["Ürün", "Satılan Adet"]];
+            rep.sortedProducts.forEach(([n, q]) => pRows.push([n, q]));
+            XLSX.utils.book_append_sheet(wb, sheet(pRows, [36, 12]), "Ürün Özeti");
+
+            const mRows = [["Ay", "TL", "USD", "EUR"]];
+            for (let m = 1; m <= 12; m++) {
+                const key = `${year}-${String(m).padStart(2, '0')}`;
+                const t = (rep.months.find(x => x.month === key) || { totals: {} }).totals;
+                mRows.push([new Date(year, m - 1, 1).toLocaleDateString('tr-TR', { month: 'long' }), r2(t.TRY), r2(t.USD), r2(t.EUR)]);
+            }
+            mRows.push(["TOPLAM", r2(rep.totals.TRY), r2(rep.totals.USD), r2(rep.totals.EUR)]);
+            XLSX.utils.book_append_sheet(wb, sheet(mRows, [12, 16, 14, 14]), "Aylık Ciro");
+
+            const lRows = [["Tarih", "Saat", "Makine", "Parça", "Üretim Adedi", "Sayaç", "Durum"]];
+            yearLogs.forEach(l => lRows.push([toDate(l.date), hhmm(l.timestamp), l.machineId || '', l.partName || '', l.count || 0, l.totalCounter !== undefined ? l.totalCounter : '', l.type === 'finish' ? 'BİTTİ' : '']));
+            XLSX.utils.book_append_sheet(wb, sheet(lRows, [11, 7, 8, 32, 12, 10, 8]), "Üretim");
+
+            const prod = computeYearProduction(yearLogs, year, machineIds);
+            const uRows = [["Parça", "Toplam Üretim", ...machineIds]];
+            prod.parts.forEach(p => uRows.push([p.name, p.total, ...machineIds.map(id => p.byMachine[id] || 0)]));
+            uRows.push(["TOPLAM", prod.total, ...machineIds.map(id => prod.parts.reduce((s, p) => s + (p.byMachine[id] || 0), 0))]);
+            XLSX.utils.book_append_sheet(wb, sheet(uRows, [32, 14, ...machineIds.map(() => 9)]), "Üretim Özeti");
+
+            return { wb, salesCount: yearSales.length, logsCount: yearLogs.length };
+        };
+
+        const loadScriptOnce = (src, globalName) => new Promise((resolve, reject) => {
+            if (window[globalName]) return resolve(window[globalName]);
+            const s = document.createElement('script');
+            s.src = src; s.onload = () => window[globalName] ? resolve(window[globalName]) : reject(new Error('Kütüphane yüklenemedi'));
+            s.onerror = () => reject(new Error('Excel kütüphanesi yüklenemedi (internet bağlantısını kontrol edin)'));
+            document.head.appendChild(s);
+        });
+        const XLSX_SRC = "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js";
+        // YEAR_END
+
         const Icon = (p) => React.createElement("svg", {...p, xmlns:"http://www.w3.org/2000/svg", width:"24", height:"24", viewBox:"0 0 24 24", fill:"none", stroke:"currentColor", strokeWidth:"2", strokeLinecap:"round", strokeLinejoin:"round"});
         const IconCheck = () => Icon({children: [React.createElement("polyline", {points:"20 6 9 17 4 12"})]});
         const IconEdit = (props) => Icon({...props, children: [React.createElement("path", {d:"M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"})]});
@@ -295,6 +411,15 @@
             const [printSale, setPrintSale] = useState(null);
             const [isSalesFormOpen, setIsSalesFormOpen] = useState(false);
             const [showReportModal, setShowReportModal] = useState(false);
+            // YIL RAPORU
+            const [reportYear, setReportYear] = useState(new Date().getFullYear());
+            const [allSales, setAllSales] = useState(null);          // eski yıllar / tüm zamanlar için isteğe bağlı yüklenir
+            const [isAllSalesLoading, setIsAllSalesLoading] = useState(false);
+            const [yearLogsCache, setYearLogsCache] = useState({});  // geçmiş yılların üretim kayıtları (yıl -> liste)
+            const [isYearLogsLoading, setIsYearLogsLoading] = useState(false);
+            const [yearDataError, setYearDataError] = useState('');
+            const [isExporting, setIsExporting] = useState(false);
+            const [exportFile, setExportFile] = useState(null);      // { file, name, info }
 
             // STATE - FİYAT LİSTESİ
             const [priceList, setPriceList] = useState([]);
@@ -369,20 +494,45 @@
             useEffect(() => {
                 if (!db || !user) return;
                 
-                const qRecent = query(collection(db, "logs"), orderBy("timestamp", "desc"), limit(3000));
+                // Kayıt sayısı sınırı yerine zaman penceresi: bu yılın tamamı + son 6 ay (bkz. logsWindowStart)
+                const winStart = logsWindowStart();
+                const qRecent = query(collection(db, "logs"), where("timestamp", ">=", winStart), orderBy("timestamp", "desc"));
                 const unsubLogs = onSnapshot(qRecent, (s) => { 
                     setRecentLogs(s.docs.map(d => ({ id: d.id, ...d.data() }))); 
                     setIsLoading(false); 
                 }, (error) => console.log("Yetki bekleniyor..."));
 
-                const unsubResets = onSnapshot(query(collection(db, "resets"), orderBy("resetDate", "desc"), limit(50)), (s) => setBatchResets(s.docs.map(d => ({ id: d.id, ...d.data() }))));
-                const unsubSales = onSnapshot(query(collection(db, "sales_demo"), orderBy("timestamp", "desc"), limit(3000)), (s) => setSales(s.docs.map(d => ({ id: d.id, ...d.data() }))));
+                const unsubResets = onSnapshot(query(collection(db, "resets"), where("resetDate", ">=", winStart), orderBy("resetDate", "desc")), (s) => setBatchResets(s.docs.map(d => ({ id: d.id, ...d.data() }))));
+                const unsubSales = onSnapshot(query(collection(db, "sales_demo"), where("date", ">=", salesWindowStart())), (s) => setSales(sortByTsDesc(s.docs.map(d => ({ id: d.id, ...d.data() })))));
                 const unsubPrices = onSnapshot(query(collection(db, "price_list"), orderBy("name", "asc")), (s) => setPriceList(s.docs.map(d => ({ id: d.id, ...d.data() }))));
                 const unsubCostRates = onSnapshot(query(collection(db, "cost_rates"), orderBy("name", "asc")), (s) => setCostRates(s.docs.map(d => ({ id: d.id, ...d.data() }))));
                 const unsubCostRecipes = onSnapshot(query(collection(db, "cost_recipes"), orderBy("name", "asc")), (s) => setCostRecipes(s.docs.map(d => ({ id: d.id, ...d.data() }))));
                 
                 return () => { unsubLogs(); unsubResets(); unsubSales(); unsubPrices(); unsubCostRates(); unsubCostRecipes(); };
             }, [user]);
+
+            // 1b. TÜM ZAMANLAR / ESKİ YILLAR: satışların tamamı sadece gerektiğinde bir kez çekilir
+            const currentYearNum = Number(today.slice(0, 4));
+            const needAllSales = showAllTimeSales || (showReportModal && reportYear < currentYearNum - 1);
+            useEffect(() => {
+                if (!db || !user || !needAllSales || allSales || isAllSalesLoading) return;
+                setIsAllSalesLoading(true); setYearDataError('');
+                getDocs(collection(db, "sales_demo"))
+                    .then(snap => setAllSales(sortByTsDesc(snap.docs.map(d => ({ id: d.id, ...d.data() })))))
+                    .catch(e => setYearDataError("Eski satışlar yüklenemedi: " + (e.message || e)))
+                    .finally(() => setIsAllSalesLoading(false));
+            }, [needAllSales, user]);
+
+            // 1c. RAPOR: geçmiş bir yıl seçildiğinde o yılın üretim kayıtları (tarih aralığı sorgusu, ek dizin gerekmez)
+            useEffect(() => {
+                if (!db || !user || !showReportModal || reportYear === currentYearNum || yearLogsCache[reportYear]) return;
+                setIsYearLogsLoading(true); setYearDataError('');
+                const [from, to] = yearRange(reportYear);
+                getDocs(query(collection(db, "logs"), where("date", ">=", from), where("date", "<=", to)))
+                    .then(snap => setYearLogsCache(c => ({ ...c, [reportYear]: snap.docs.map(d => ({ id: d.id, ...d.data() })) })))
+                    .catch(e => setYearDataError("Üretim kayıtları yüklenemedi: " + (e.message || e)))
+                    .finally(() => setIsYearLogsLoading(false));
+            }, [showReportModal, reportYear, user]);
 
             // 2. GEÇMİŞ: TARİH BAZLI DİNLEYİCİ
             useEffect(() => {
@@ -582,15 +732,22 @@
                 return { data: Object.values(summary), dateLabel: yesterdayFormatted }; 
             }, [recentLogs, today]);
 
+            // Canlı satışlar (son 2 yıl) + isteğe bağlı yüklenen daha eski satışlar
+            const salesAll = useMemo(() => {
+                if (!allSales) return sales;
+                const cut = salesWindowStart();
+                return [...sales, ...allSales.filter(s => !s.date || s.date < cut)];
+            }, [sales, allSales]);
+
             const filteredSales = useMemo(() => {
-                let result = sales;
+                let result = showAllTimeSales ? salesAll : sales;
                 if (!showAllTimeSales) {
                     result = result.filter(s => s.date && s.date.startsWith(selectedSalesMonth));
                 }
                 if (searchTerm) result = result.filter(s => (s.customer || '').includes(searchTerm.toUpperCase()));
                 if (productSearchTerm) result = result.filter(s => s.items && s.items.some(i => i.product.includes(productSearchTerm.toUpperCase())));
                 return result;
-            }, [sales, searchTerm, productSearchTerm, selectedSalesMonth, showAllTimeSales]);
+            }, [sales, salesAll, searchTerm, productSearchTerm, selectedSalesMonth, showAllTimeSales]);
 
             const filteredPriceList = useMemo(() => {
                 let result = priceList;
@@ -608,83 +765,56 @@
                 return [...new Set([...saleProds, ...priceProds])].sort();
             }, [sales, priceList]);
 
-            // Aylık ciro geçmişi: her ay için döviz bazlı toplam (rapordaki "Aylık Ciro Geçmişi" bölümü için)
-            const monthlyStats = useMemo(() => {
-                const byMonth = {};
-                sales.forEach(s => {
-                    if (!s.date) return;
-                    const monthKey = String(s.date).slice(0, 7);
-                    const cur = s.currency || 'TRY';
-                    if (!byMonth[monthKey]) byMonth[monthKey] = { TRY: 0, USD: 0, EUR: 0 };
-                    if (byMonth[monthKey][cur] === undefined) byMonth[monthKey][cur] = 0;
-                    byMonth[monthKey][cur] += (s.grandTotal || 0);
-                });
-                return Object.keys(byMonth).sort((a,b) => b.localeCompare(a)).map(m => ({ month: m, totals: byMonth[m] }));
-            }, [sales]);
-
-            const salesStats = useMemo(() => {
-                const now = new Date();
-                const stats = {
-                    TRY: { monthly: 0, yearly: 0 },
-                    USD: { monthly: 0, yearly: 0 },
-                    EUR: { monthly: 0, yearly: 0 }
-                };
-                sales.forEach(s => {
-                    const d = new Date(s.date);
-                    const cur = s.currency || 'TRY';
-                    if (!stats[cur]) stats[cur] = { monthly: 0, yearly: 0 };
-                    
-                    if (d.getFullYear() === now.getFullYear()) {
-                        stats[cur].yearly += (s.grandTotal || 0);
-                        if (d.getMonth() === now.getMonth()) {
-                            stats[cur].monthly += (s.grandTotal || 0);
-                        }
-                    }
-                });
-                return stats;
+            // ===== YÖNETİM RAPORU (seçili yıl) =====
+            const reportYears = useMemo(() => { const ys = []; for (let y = currentYearNum; y >= FIRST_DATA_YEAR; y--) ys.push(y); return ys; }, [currentYearNum]);
+            const salesForYear = (y) => (y >= currentYearNum - 1 ? sales : (allSales ? salesAll : null));
+            const yearReport = useMemo(() => { const src = salesForYear(reportYear); return src ? computeYearReport(src, reportYear) : null; }, [sales, salesAll, allSales, reportYear, currentYearNum]);
+            const prevYearReport = useMemo(() => { const src = salesForYear(reportYear - 1); return src ? computeYearReport(src, reportYear - 1) : null; }, [sales, salesAll, allSales, reportYear, currentYearNum]);
+            const currentMonthTotals = useMemo(() => {
+                const mk = today.slice(0, 7); const t = {};
+                sales.forEach(s => { if (String(s.date || '').slice(0, 7) === mk) { const c = s.currency || 'TRY'; t[c] = (t[c] || 0) + (s.grandTotal || 0); } });
+                return t;
             }, [sales, today]);
+            const yearProduction = useMemo(() => {
+                const src = reportYear === currentYearNum ? recentLogs : yearLogsCache[reportYear];
+                return src ? computeYearProduction(src, reportYear, MACHINES.map(m => m.id)) : null;
+            }, [recentLogs, yearLogsCache, reportYear, currentYearNum]);
 
-            // GÜNCELLEME: Müşteri cirolarını döviz türüne göre ayırdık
-            const reportData = useMemo(() => {
-                const productStats = {}; 
-                const customerStats = {}; 
-                const currentYear = new Date().getFullYear();
-                
-                sales.forEach(s => {
-                    if (new Date(s.date).getFullYear() === currentYear) {
-                        const cur = s.currency || 'TRY';
-                        
-                        // Müşteri ciro hesaplaması (Döviz bazlı)
-                        if (!customerStats[s.customer]) customerStats[s.customer] = {};
-                        if (!customerStats[s.customer][cur]) customerStats[s.customer][cur] = 0;
-                        customerStats[s.customer][cur] += (s.grandTotal || 0);
+            // Excel: seçili yılın tüm satış ve üretim kayıtları Firebase'den taze çekilir.
+            // iPhone'da paylaşım menüsü ancak doğrudan dokunuşla açılabildiği için iki adım: önce HAZIRLA, sonra PAYLAŞ/İNDİR.
+            const prepareYearExcel = async () => {
+                if (isExporting) return;
+                setIsExporting(true); setExportFile(null);
+                try {
+                    const XLSX = await loadScriptOnce(XLSX_SRC, 'XLSX');
+                    const [from, to] = yearRange(reportYear);
+                    const [sSnap, lSnap] = await Promise.all([
+                        getDocs(query(collection(db, "sales_demo"), where("date", ">=", from), where("date", "<=", to))),
+                        getDocs(query(collection(db, "logs"), where("date", ">=", from), where("date", "<=", to)))
+                    ]);
+                    const res = buildYearWorkbook(XLSX, reportYear, sSnap.docs.map(d => d.data()), lSnap.docs.map(d => d.data()), MACHINES.map(m => m.id));
+                    const buf = XLSX.write(res.wb, { bookType: 'xlsx', type: 'array' });
+                    const name = `akdeniz-makina-${reportYear}.xlsx`;
+                    const file = new File([buf], name, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+                    setExportFile({ file, name, info: `${res.salesCount} satış, ${res.logsCount} üretim kaydı` });
+                } catch (e) { alert("Excel hazırlanamadı: " + (e.message || e)); }
+                finally { setIsExporting(false); }
+            };
+            const downloadExportFile = () => {
+                if (!exportFile) return;
+                const url = URL.createObjectURL(exportFile.file);
+                const a = document.createElement('a'); a.href = url; a.download = exportFile.name;
+                document.body.appendChild(a); a.click(); a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 10000);
+            };
+            const shareExportFile = async () => {
+                if (!exportFile) return;
+                try {
+                    if (navigator.canShare && navigator.canShare({ files: [exportFile.file] })) await navigator.share({ files: [exportFile.file] });
+                    else downloadExportFile();
+                } catch (e) { if (e && e.name === 'AbortError') return; downloadExportFile(); }
+            };
 
-                        // Ürün adet hesaplaması
-                        if (s.items) { 
-                            s.items.forEach(item => { 
-                                if (!productStats[item.product]) productStats[item.product] = 0; 
-                                productStats[item.product] += (item.count || 0); 
-                            }); 
-                        }
-                    }
-                });
-                
-                const sortedProducts = Object.entries(productStats).sort((a,b) => b[1] - a[1]);
-                
-                // Müşterileri düz bir listeye çevir ve sırala
-                const flatCustomers = [];
-                Object.entries(customerStats).forEach(([cus, curs]) => {
-                    Object.entries(curs).forEach(([cur, val]) => {
-                        flatCustomers.push({ name: cus, currency: cur, total: val });
-                    });
-                });
-                // Kabaca sayısal büyüklüğe göre sırala (Döviz kurları farklı olsa da liste düzeni için)
-                flatCustomers.sort((a,b) => b.total - a.total);
-
-                return { sortedProducts, flatCustomers };
-            }, [sales, today]);
-
-            
             const handleDownloadPdf = () => {
                 if(!window.jspdf) { alert("PDF motoru yüklenemedi."); return; }
                 try {
@@ -1366,55 +1496,95 @@
                         React.createElement("div", {className: "flex justify-between items-center mb-4 border-b pb-2"}, React.createElement("h3", {className: "font-bold text-lg"}, "Yönetim Raporu"), React.createElement("button", {onClick: ()=>setShowReportModal(false), className: "p-2 bg-slate-100 rounded-full"}, React.createElement(IconClose))),
                         React.createElement("div", {className: "overflow-y-auto flex-1 pr-2 space-y-6"},
                             
-                            React.createElement("div", {className: "space-y-2"},
-                                ['TRY', 'USD', 'EUR'].map(cur => {
-                                    const stat = salesStats[cur];
-                                    if (!stat || stat.yearly === 0) return null;
-                                    const isExport = cur !== 'TRY';
-                                    return React.createElement("div", {key: cur, className: `p-3 rounded-xl border flex justify-between items-center ${isExport ? 'bg-emerald-50 border-emerald-100' : 'bg-blue-50 border-blue-100'}`},
+                            // Yıl seçici + Excel
+                            React.createElement("div", {className: "bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2"},
+                                React.createElement("div", {className: "flex gap-2 items-center"},
+                                    React.createElement("select", {value: reportYear, onChange: e => { setReportYear(Number(e.target.value)); setExportFile(null); }, className: "flex-1 p-2 border rounded-lg font-bold text-sm bg-white outline-none"},
+                                        reportYears.map(y => React.createElement("option", {key: y, value: y}, y + (y === currentYearNum ? " (bu yıl)" : "")))
+                                    ),
+                                    React.createElement("button", {onClick: prepareYearExcel, disabled: isExporting, className: "flex-none px-3 py-2 bg-emerald-600 text-white rounded-lg font-bold text-xs active:bg-emerald-700 disabled:opacity-60"}, isExporting ? "Hazırlanıyor..." : "EXCEL HAZIRLA")
+                                ),
+                                exportFile && React.createElement("div", {className: "bg-emerald-50 border border-emerald-200 rounded-lg p-2"},
+                                    React.createElement("div", {className: "text-xs text-emerald-800 font-bold mb-2"}, exportFile.name + " hazır — " + exportFile.info),
+                                    React.createElement("div", {className: "flex gap-2"},
+                                        React.createElement("button", {onClick: shareExportFile, className: "flex-[2] py-2 bg-emerald-600 text-white rounded-lg font-bold text-xs active:bg-emerald-700"}, "PAYLAŞ"),
+                                        React.createElement("button", {onClick: downloadExportFile, className: "flex-1 py-2 bg-white border border-emerald-300 text-emerald-700 rounded-lg font-bold text-xs"}, "İNDİR")
+                                    )
+                                ),
+                                yearDataError && React.createElement("div", {className: "text-xs text-red-600"}, yearDataError)
+                            ),
+
+                            !yearReport ? React.createElement("div", {className: "text-sm text-slate-400 text-center py-6"}, isAllSalesLoading ? reportYear + " satışları yükleniyor..." : "Veri bekleniyor...") :
+                            React.createElement(React.Fragment, {},
+                                React.createElement("div", {className: "space-y-2"},
+                                    yearReport.count === 0 && React.createElement("div", {className: "text-sm text-slate-400"}, reportYear + " yılında satış kaydı yok."),
+                                    ['TRY', 'USD', 'EUR'].map(cur => {
+                                        const total = yearReport.totals[cur] || 0;
+                                        const prev = prevYearReport ? (prevYearReport.totals[cur] || 0) : null;
+                                        if (total === 0 && !prev) return null;
+                                        const isExport = cur !== 'TRY';
+                                        const diff = prev ? Math.round((total - prev) / prev * 100) : null;
+                                        return React.createElement("div", {key: cur, className: `p-3 rounded-xl border flex justify-between items-center ${isExport ? 'bg-emerald-50 border-emerald-100' : 'bg-blue-50 border-blue-100'}`},
+                                            React.createElement("div", {},
+                                                React.createElement("div", {className: `text-[10px] font-bold ${isExport ? 'text-emerald-600' : 'text-blue-600'}`}, isExport ? `İHRACAT CİRO (${cur})` : `YURTİÇİ CİRO (${cur})`),
+                                                reportYear === currentYearNum && React.createElement("div", {className: "text-xs text-slate-500 mt-1"}, "Bu Ay: " + formatMoney(currentMonthTotals[cur] || 0, cur)),
+                                                prev !== null && React.createElement("div", {className: "text-xs text-slate-500 mt-0.5"}, (reportYear - 1) + ": " + formatMoney(prev, cur),
+                                                    diff !== null && React.createElement("span", {className: `ml-1 font-bold ${diff >= 0 ? 'text-emerald-600' : 'text-red-500'}`}, (diff >= 0 ? "▲ %" : "▼ %") + Math.abs(diff))
+                                                )
+                                            ),
+                                            React.createElement("div", {className: "text-right"},
+                                                React.createElement("div", {className: "text-[10px] text-slate-400 font-bold"}, reportYear + (reportYear === currentYearNum ? " (BUGÜNE KADAR)" : " TOPLAM")),
+                                                React.createElement("div", {className: "text-lg font-black text-slate-700"}, formatMoney(total, cur))
+                                            )
+                                        );
+                                    })
+                                ),
+
+                                React.createElement("div", {},
+                                    React.createElement("h4", {className: "text-xs font-bold text-purple-700 uppercase mb-2"}, reportYear + " Aylık Ciro"),
+                                    yearReport.months.length === 0 ? React.createElement("div", {className: "text-gray-400 text-sm"}, "Veri yok") : yearReport.months.map(({month, totals}) => {
+                                        const label = new Date(month + '-01T00:00:00').toLocaleDateString('tr-TR', { month: 'long', year: 'numeric' });
+                                        const parts = ['TRY', 'USD', 'EUR'].filter(c => totals[c] > 0);
+                                        return React.createElement("div", {key: month, className: "py-2 border-b border-slate-50"},
+                                            React.createElement("div", {className: "text-sm font-bold text-slate-700 mb-1"}, label),
+                                            React.createElement("div", {className: "flex flex-wrap gap-1.5"},
+                                                parts.map(c => React.createElement("span", {
+                                                    key: c,
+                                                    className: `text-xs font-bold px-2 py-1 rounded ${c === 'TRY' ? 'bg-blue-50 text-blue-700' : 'bg-emerald-50 text-emerald-700'}`
+                                                }, formatMoney(totals[c], c) + (c !== 'TRY' ? ' (İhracat)' : '')))
+                                            )
+                                        );
+                                    })
+                                ),
+
+                                React.createElement("div", {},
+                                    React.createElement("h4", {className: "text-xs font-bold text-purple-700 uppercase mb-2"}, "En Çok Satan Ürünler"),
+                                    yearReport.sortedProducts.length === 0 ? React.createElement("div", {className: "text-gray-400 text-sm"}, "Veri yok") : yearReport.sortedProducts.map(([name, qty], i) => React.createElement("div", {key: i, className: "flex justify-between text-sm py-1 border-b border-slate-50"}, React.createElement("span", {}, name), React.createElement("span", {className: "font-bold"}, qty + " Adet")))
+                                ),
+
+                                React.createElement("div", {},
+                                    React.createElement("h4", {className: "text-xs font-bold text-purple-700 uppercase mb-2"}, "Müşteri Ciroları"),
+                                    yearReport.flatCustomers.length === 0 ? React.createElement("div", {className: "text-gray-400 text-sm"}, "Veri yok") : yearReport.flatCustomers.map((c, i) => React.createElement("div", {key: i, className: "flex justify-between items-center text-sm py-1 border-b border-slate-50"},
                                         React.createElement("div", {},
-                                            React.createElement("div", {className: `text-[10px] font-bold ${isExport ? 'text-emerald-600' : 'text-blue-600'}`}, isExport ? `İHRACAT CİRO (${cur})` : `YURTİÇİ CİRO (${cur})`),
-                                            React.createElement("div", {className: "text-xs text-slate-500 mt-1"}, "Bu Ay: " + formatMoney(stat.monthly, cur))
+                                            React.createElement("span", {}, c.name),
+                                            c.currency !== 'TRY' && React.createElement("span", {className: "text-[9px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded ml-2 font-bold"}, "İHRACAT")
                                         ),
-                                        React.createElement("div", {className: "text-right"},
-                                            React.createElement("div", {className: "text-[10px] text-slate-400 font-bold"}, "BU YIL TOPLAM"),
-                                            React.createElement("div", {className: "text-lg font-black text-slate-700"}, formatMoney(stat.yearly, cur))
-                                        )
-                                    );
-                                })
+                                        React.createElement("span", {className: "font-bold"}, formatMoney(c.total, c.currency))
+                                    ))
+                                )
                             ),
 
                             React.createElement("div", {},
-                                React.createElement("h4", {className: "text-xs font-bold text-purple-700 uppercase mb-2"}, "Aylık Ciro Geçmişi"),
-                                monthlyStats.length === 0 ? React.createElement("div", {className: "text-gray-400 text-sm"}, "Veri yok") : monthlyStats.map(({month, totals}) => {
-                                    const label = new Date(month + '-01T00:00:00').toLocaleDateString('tr-TR', { month: 'long', year: 'numeric' });
-                                    const parts = ['TRY', 'USD', 'EUR'].filter(c => totals[c] > 0);
-                                    return React.createElement("div", {key: month, className: "py-2 border-b border-slate-50"},
-                                        React.createElement("div", {className: "text-sm font-bold text-slate-700 mb-1"}, label),
-                                        React.createElement("div", {className: "flex flex-wrap gap-1.5"},
-                                            parts.map(c => React.createElement("span", {
-                                                key: c,
-                                                className: `text-xs font-bold px-2 py-1 rounded ${c === 'TRY' ? 'bg-blue-50 text-blue-700' : 'bg-emerald-50 text-emerald-700'}`
-                                            }, formatMoney(totals[c], c) + (c !== 'TRY' ? ' (İhracat)' : '')))
-                                        )
-                                    );
-                                })
-                            ),
-
-                            React.createElement("div", {},
-                                React.createElement("h4", {className: "text-xs font-bold text-purple-700 uppercase mb-2"}, "En Çok Satan Ürünler"),
-                                reportData.sortedProducts.length === 0 ? React.createElement("div", {className: "text-gray-400 text-sm"}, "Veri yok") : reportData.sortedProducts.map(([name, qty], i) => React.createElement("div", {key: i, className: "flex justify-between text-sm py-1 border-b border-slate-50"}, React.createElement("span", {}, name), React.createElement("span", {className: "font-bold"}, qty + " Adet")))
-                            ),
-                            
-                            React.createElement("div", {},
-                                React.createElement("h4", {className: "text-xs font-bold text-purple-700 uppercase mb-2"}, "Müşteri Ciroları"),
-                                reportData.flatCustomers.length === 0 ? React.createElement("div", {className: "text-gray-400 text-sm"}, "Veri yok") : reportData.flatCustomers.map((c, i) => React.createElement("div", {key: i, className: "flex justify-between items-center text-sm py-1 border-b border-slate-50"}, 
-                                    React.createElement("div", {}, 
-                                        React.createElement("span", {}, c.name),
-                                        c.currency !== 'TRY' && React.createElement("span", {className: "text-[9px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded ml-2 font-bold"}, "İHRACAT")
-                                    ), 
-                                    React.createElement("span", {className: "font-bold"}, formatMoney(c.total, c.currency))
-                                ))
+                                React.createElement("h4", {className: "text-xs font-bold text-purple-700 uppercase mb-2"}, reportYear + " Üretim (Parça Bazında)"),
+                                !yearProduction ? React.createElement("div", {className: "text-gray-400 text-sm"}, isYearLogsLoading ? "Yükleniyor..." : "Veri yok") :
+                                yearProduction.parts.length === 0 ? React.createElement("div", {className: "text-gray-400 text-sm"}, "Veri yok") :
+                                React.createElement("div", {},
+                                    React.createElement("div", {className: "flex justify-between text-sm py-1 border-b border-slate-200 font-bold text-slate-700"}, React.createElement("span", {}, "TOPLAM"), React.createElement("span", {}, yearProduction.total.toLocaleString('tr-TR') + " Adet")),
+                                    yearProduction.parts.map(p => React.createElement("div", {key: p.name, className: "py-1 border-b border-slate-50"},
+                                        React.createElement("div", {className: "flex justify-between text-sm"}, React.createElement("span", {}, p.name), React.createElement("span", {className: "font-bold"}, p.total.toLocaleString('tr-TR') + " Adet")),
+                                        React.createElement("div", {className: "text-[10px] text-slate-400"}, MACHINES.filter(m => p.byMachine[m.id]).map(m => m.id + ": " + p.byMachine[m.id].toLocaleString('tr-TR')).join("  •  "))
+                                    ))
+                                )
                             )
                         )
                     )
