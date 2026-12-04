@@ -899,6 +899,22 @@
 
             const handleAddToCart = () => { if (!product || !count || !price) return alert("Eksik bilgi!"); const numCount = parseFloat(count); const numPrice = parseFloat(price); const subTotal = numCount * numPrice; const kdv = taxIncluded ? subTotal * 0.20 : 0; const newItem = { id: Date.now(), product: product.toUpperCase(), count: numCount, price: numPrice, currency: currency, taxIncluded, total: subTotal + kdv, kdvValue: kdv }; setCart([...cart, newItem]); setProduct(''); setCount(''); setPrice(''); };
 
+            // Sepetteki bir kalemi yerinde düzenleme (adet, fiyat, KDV)
+            const [editingCartId, setEditingCartId] = useState(null);
+            const [cartDraft, setCartDraft] = useState({ count: '', price: '', taxIncluded: false });
+            const startCartEdit = (item) => { setEditingCartId(item.id); setCartDraft({ count: String(item.count), price: String(item.price), taxIncluded: !!item.taxIncluded }); };
+            const saveCartEdit = () => {
+                const n = parseFloat(String(cartDraft.count).replace(',', '.'));
+                const pr = parseFloat(String(cartDraft.price).replace(',', '.'));
+                if (isNaN(n) || n <= 0 || isNaN(pr) || pr < 0) return alert("Adet ve fiyatı kontrol edin.");
+                setCart(prev => prev.map(c => {
+                    if (c.id !== editingCartId) return c;
+                    const sub = n * pr; const kdv = cartDraft.taxIncluded ? sub * 0.20 : 0;
+                    return { ...c, count: n, price: pr, taxIncluded: cartDraft.taxIncluded, kdvValue: kdv, total: sub + kdv };
+                }));
+                setEditingCartId(null);
+            };
+
             // Fiyatlar sekmesinden dokunarak sepete ekleme: aynı ürün+fiyat zaten sepetteyse adedini artırır
             // Sepetteki bir ürünün adedini kesin olarak belirler (0 veya altıysa sepetten çıkarır)
             const setCartItemQty = (item, newQty) => {
@@ -1266,10 +1282,30 @@
                                 )
                             ),
                             cart.length > 0 && React.createElement("div", {className: "space-y-2 pt-2"},
-                                cart.map(item => React.createElement("div", {key: item.id, className: "flex justify-between text-xs border-b pb-2"}, 
-                                    React.createElement("div", {}, React.createElement("div",{className:"font-bold"},item.product), 
-                                    React.createElement("div",{className:"text-slate-400"},`${item.count} x ${item.price} ${CURRENCIES[item.currency]?.symbol || '₺'}`)),
-                                    React.createElement("div", {className:"flex gap-2 items-center"}, React.createElement("span",{className:"font-bold"},formatMoney(item.total, item.currency)), React.createElement("button", {onClick:()=>setCart(cart.filter(c=>c.id!==item.id))}, React.createElement(IconClose,{width:14}))))),
+                                cart.map(item => editingCartId === item.id
+                                    ? React.createElement("div", {key: item.id, className: "border-2 border-purple-300 bg-purple-50 rounded-lg p-2 space-y-2"},
+                                        React.createElement("div", {className: "font-bold text-xs"}, item.product),
+                                        React.createElement("div", {className: "flex gap-2"},
+                                            React.createElement("label", {className: "flex-1"}, React.createElement("div", {className: "text-[10px] text-slate-500 font-bold"}, "ADET"),
+                                                React.createElement("input", {type: "number", inputMode: "decimal", value: cartDraft.count, onChange: e => setCartDraft({ ...cartDraft, count: e.target.value }), className: "w-full p-2 border rounded-lg text-center font-bold bg-white"})),
+                                            React.createElement("label", {className: "flex-1"}, React.createElement("div", {className: "text-[10px] text-slate-500 font-bold"}, "BİRİM FİYAT (" + (CURRENCIES[item.currency]?.symbol || '₺') + ")"),
+                                                React.createElement("input", {type: "number", inputMode: "decimal", value: cartDraft.price, onChange: e => setCartDraft({ ...cartDraft, price: e.target.value }), className: "w-full p-2 border rounded-lg text-center font-bold bg-white"}))
+                                        ),
+                                        React.createElement("label", {className: "flex items-center gap-2 text-xs font-bold text-purple-700"},
+                                            React.createElement("input", {type: "checkbox", checked: cartDraft.taxIncluded, onChange: e => setCartDraft({ ...cartDraft, taxIncluded: e.target.checked }), className: "w-4 h-4 accent-purple-600"}), "KDV (%20) Ekle"),
+                                        React.createElement("div", {className: "flex gap-2"},
+                                            React.createElement("button", {onClick: () => setEditingCartId(null), className: "flex-1 py-2 bg-white border rounded-lg font-bold text-xs text-slate-600"}, "İPTAL"),
+                                            React.createElement("button", {onClick: saveCartEdit, className: "flex-[2] py-2 bg-purple-600 text-white rounded-lg font-bold text-xs active:bg-purple-700"}, "GÜNCELLE")
+                                        )
+                                    )
+                                    : React.createElement("div", {key: item.id, className: "flex justify-between text-xs border-b pb-2"},
+                                        React.createElement("div", {className: "flex-1 min-w-0 cursor-pointer active:opacity-60", onClick: () => startCartEdit(item)},
+                                            React.createElement("div",{className:"font-bold"},item.product),
+                                            React.createElement("div",{className:"text-slate-400"},`${item.count} x ${item.price} ${CURRENCIES[item.currency]?.symbol || '₺'}` + (item.taxIncluded ? " + KDV" : ""))),
+                                        React.createElement("div", {className:"flex gap-2 items-center"},
+                                            React.createElement("span",{className:"font-bold"},formatMoney(item.total, item.currency)),
+                                            React.createElement("button", {onClick: () => startCartEdit(item), className: "px-2 py-1 bg-purple-100 text-purple-700 rounded font-bold text-[10px]"}, "DÜZENLE"),
+                                            React.createElement("button", {onClick:()=>{ if (editingCartId === item.id) setEditingCartId(null); setCart(cart.filter(c=>c.id!==item.id)); }}, React.createElement(IconClose,{width:14}))))),
                                 
                                 React.createElement("div", {className: "bg-slate-50 p-3 rounded-lg mt-3 text-sm space-y-1 text-right"},
                                     React.createElement("div", {className: "flex justify-between text-slate-500"}, React.createElement("span", {}, "Ara Toplam"), React.createElement("span", {}, formatMoney(cartTotals.subTotal, cartTotals.currency))),
